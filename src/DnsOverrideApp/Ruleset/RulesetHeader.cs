@@ -18,7 +18,7 @@ namespace DnsOverride.Ruleset
     {
         #region constants
 
-        public const int SupportedVersion = 2;
+        public const int SupportedVersion = 3;
         const int MaxTargets = 256;
 
         #endregion
@@ -73,8 +73,8 @@ namespace DnsOverride.Ruleset
                     throw new RulesetFormatException(where + ": ожидался JSON-объект.");
 
                 int version = JsonUtil.RequireInt32(root, "version", where);
-                if (version is not (1 or SupportedVersion))
-                    throw new RulesetFormatException(where + ": version=" + version + " не поддерживается (приложение понимает 1 и " + SupportedVersion + ").");
+                if (version is < 1 or > SupportedVersion)
+                    throw new RulesetFormatException(where + ": version=" + version + " не поддерживается (приложение понимает 1–" + SupportedVersion + ").");
 
                 long revision = JsonUtil.RequireInt64(root, "revision", where);
                 string generatedAt = JsonUtil.RequireString(root, "generatedAt", where);
@@ -134,9 +134,9 @@ namespace DnsOverride.Ruleset
                 QtypePolicy qtypePolicy = QtypePolicy.Parse(JsonUtil.RequireProperty(root, "qtypePolicy", where), warnings);
 
                 if (version == 1 && root.TryGetProperty("policy", out _))
-                    throw new RulesetFormatException(where + ": policy требует version=2.");
-                BypassPolicy policy = version == SupportedVersion
-                    ? BypassPolicy.Parse(JsonUtil.RequireProperty(root, "policy", where), targetCount)
+                    throw new RulesetFormatException(where + ": policy требует version=2 или 3.");
+                BypassPolicy policy = version >= 2
+                    ? BypassPolicy.Parse(JsonUtil.RequireProperty(root, "policy", where), targetCount, version)
                     : BypassPolicy.Empty;
 
                 return new RulesetHeader(version, revision, generatedAt, generator, count, sha256, engine, targets, qtypePolicy, defaultTargetIndex, warnings, policy);

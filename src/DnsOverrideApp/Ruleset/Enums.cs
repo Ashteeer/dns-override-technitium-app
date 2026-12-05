@@ -11,7 +11,8 @@ namespace DnsOverride.Ruleset
     enum RuleAction : byte
     {
         Passthru = 0,
-        Override = 1
+        Override = 1,
+        Allowlist = 2
     }
 
     /// <summary><c>targets[].mode</c>.</summary>

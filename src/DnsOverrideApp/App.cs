@@ -146,19 +146,30 @@ namespace DnsOverride
             // Пропускаем и вложенные вызовы обработчика для целей CNAME/ANAME.
             if (!isRecursionAllowed && (bypass.HasNames || bypass.HasNetworks))
                 return Passthru();
-            if (bypass.AllowsName(question.Name))
+            bool hasManualRule = bypass.TryMatchManual(question.Name, out BypassPolicy.ManualRule manual);
+            if (!hasManualRule && bypass.AllowsName(question.Name))
                 return Passthru();
 
-            RuleMatch match = snapshot.Match(question.Name);
+            RuleMatch match = hasManualRule ? RuleMatch.NotFound : snapshot.Match(question.Name);
 
             int targetIndex;
             ZoneName zone;
 
-            if (match.Found)
+            if (hasManualRule)
+            {
+                if (manual.Action != RuleAction.Override)
+                {
+                    LogMatch(snapshot, question, manual.IsApex, ZoneName.FromQuestion(manual.Domain), "passthru");
+                    return Passthru();
+                }
+                targetIndex = manual.TargetIndex;
+                zone = ZoneName.FromQuestion(manual.Domain);
+            }
+            else if (match.Found)
             {
                 if (match.Action == RuleAction.Passthru)
                 {
-                    LogMatch(snapshot, question, match, "passthru");
+                    LogMatch(snapshot, question, match.IsApex, ZoneName.FromRule(snapshot, match.LineIndex), "passthru");
                     return Passthru();
                 }
 
@@ -217,8 +228,9 @@ namespace DnsOverride
                     break;
             }
 
-            if (match.Found)
-                LogMatch(snapshot, question, match, kind.ToString().ToLowerInvariant());
+            if (hasManualRule || match.Found)
+                LogMatch(snapshot, question, hasManualRule ? manual.IsApex : match.IsApex, zone,
+                    kind.ToString().ToLowerInvariant());
 
             return response;
         }
@@ -234,7 +246,7 @@ namespace DnsOverride
                 response.Truncation || response.NextDatagram is not null ||
                 response.RCODE is not (DnsResponseCode.NoError or DnsResponseCode.NxDomain) ||
                 request.OPCODE != DnsOpcode.StandardQuery || request.Question.Count != 1 ||
-                request.Question[0].Class != DnsClass.IN || !snapshot.Header.Policy.AllowsName(request.Question[0].Name))
+                request.Question[0].Class != DnsClass.IN || !snapshot.Header.Policy.RestoresOriginal(request.Question[0].Name))
                 return response;
 
             // Passthru позволяет Technitium снова вызвать приложение для цели CNAME.
@@ -290,7 +302,7 @@ namespace DnsOverride
             }
         }
 
-        void LogMatch(RulesetSnapshot snapshot, DnsQuestionRecord question, RuleMatch match, string outcome)
+        void LogMatch(RulesetSnapshot snapshot, DnsQuestionRecord question, bool isApex, ZoneName zone, string outcome)
         {
             EngineSettings engine = snapshot.Header.Engine;
 
@@ -302,7 +314,7 @@ namespace DnsOverride
 
             _log?.Write("DNS Override: " + question.Name + " " + question.Type
                 + " → " + outcome
-                + " (правило " + (match.IsApex ? "apex" : "wildcard") + " на " + snapshot.GetRuleDomain(match.LineIndex) + ")");
+                + " (правило " + (isApex ? "apex" : "wildcard") + " на " + zone.Value + ")");
         }
 
         /// <summary>

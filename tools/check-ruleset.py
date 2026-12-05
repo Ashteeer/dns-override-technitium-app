@@ -96,14 +96,28 @@ def check_header_schema(header: dict) -> list[str]:
 
 def check_policy(header: dict) -> list[str]:
     version = header.get("version")
-    if type(version) is not int or version not in (1, 2):
+    if type(version) is not int or version not in (1, 2, 3):
         return [f"неподдерживаемая версия {version!r}"]
     if version == 1:
-        return ["policy требует version=2"] if "policy" in header else []
+        return ["policy требует version=2 или 3"] if "policy" in header else []
     policy = header.get("policy")
     if not isinstance(policy, dict):
         return ["policy должен быть объектом"]
     errors = []
+    if version == 3:
+        manual = policy.get("manualRules")
+        if not isinstance(manual, dict):
+            errors.append("policy.manualRules: ожидался объект")
+        else:
+            for name, action in manual.items():
+                domain = name.removeprefix("@")
+                if len(domain) > 253 or any(not LABEL_RE.fullmatch(label) for label in domain.split(".")):
+                    errors.append(f"policy.manualRules: некорректный домен {name!r}")
+                if not (action in ("passthru", "allowlist") or
+                        type(action) is int and 0 <= action < len(header.get("targets", []))):
+                    errors.append(f"policy.manualRules: некорректное действие для {name!r}")
+    elif "manualRules" in policy:
+        errors.append("policy.manualRules требует version=3")
     for key in ("allowDomains", "protectedZones", "allowNetworks", "patterns"):
         items = policy.get(key, [])
         if not isinstance(items, list):
@@ -205,11 +219,9 @@ def lookup(rs: Ruleset, qname: str) -> tuple[str, str | None, str]:
     q = qname.strip(".").lower().encode("idna").decode("ascii") if any(ord(c) > 127 for c in qname) else qname.strip(".").lower()
     labels = q.split(".")
     policy = rs.header.get("policy", {})
-    suffixes = {".".join(labels[i:]) for i in range(len(labels))}
+    suffixes = [".".join(labels[i:]) for i in range(len(labels))]
     approved = set(policy.get("allowDomains", []))
-    if "@" + q in approved or suffixes & approved:
-        return "passthru", None, "белый список доменов"
-    protected = len(labels) < 2 or suffixes.intersection(policy.get("protectedZones", []))
+    protected = len(labels) < 2 or set(suffixes).intersection(policy.get("protectedZones", []))
     patterns = policy.get("patterns", [])
 
     def match_patterns(allowlist: bool):
@@ -238,6 +250,16 @@ def lookup(rs: Ruleset, qname: str) -> tuple[str, str | None, str]:
             reason += " — белый список IP проверяется по реальному DNS-ответу"
         return action, target, reason
 
+    manual = policy.get("manualRules", {})
+    for key in ["@" + q, *suffixes]:
+        if key in manual:
+            action = manual[key]
+            if isinstance(action, int):
+                return with_ip("override", rs.header["targets"][action]["name"], f"ручное правило '{key}'")
+            return "passthru", None, f"ручное исключение '{key}'"
+
+    if "@" + q in approved or approved.intersection(suffixes):
+        return "passthru", None, "белый список доменов"
     found = match_patterns(allowlist=True)
     if found:
         return found

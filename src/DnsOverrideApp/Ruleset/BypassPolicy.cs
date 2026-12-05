@@ -19,21 +19,29 @@ namespace DnsOverride.Ruleset
         readonly HashSet<string> _exact = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         readonly HashSet<string> _suffixes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         readonly HashSet<string> _protected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<string, ManualRule> _manualExact = new(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<string, ManualRule> _manualSuffixes = new(StringComparer.OrdinalIgnoreCase);
         readonly List<DomainPattern> _allowPatterns = new List<DomainPattern>();
         readonly List<DomainPattern> _rules = new List<DomainPattern>();
         readonly List<AddressRange> _ipv4 = new List<AddressRange>();
         readonly List<AddressRange> _ipv6 = new List<AddressRange>();
 
         public bool HasNetworks => (_ipv4.Count != 0) || (_ipv6.Count != 0);
-        public bool HasNames => (_exact.Count != 0) || (_suffixes.Count != 0) || (_allowPatterns.Count != 0);
-        public int Count => _exact.Count + _suffixes.Count + _ipv4.Count + _ipv6.Count + _allowPatterns.Count + _rules.Count;
+        bool _hasManualAllowlist;
+        public bool HasNames => _hasManualAllowlist || (_exact.Count != 0) || (_suffixes.Count != 0) || (_allowPatterns.Count != 0);
+        public int Count => _exact.Count + _suffixes.Count + _ipv4.Count + _ipv6.Count +
+            _allowPatterns.Count + _rules.Count + _manualExact.Count + _manualSuffixes.Count;
 
-        public static BypassPolicy Parse(JsonElement json, int targetCount)
+        public static BypassPolicy Parse(JsonElement json, int targetCount, int version)
         {
             if (json.ValueKind != JsonValueKind.Object)
                 throw new RulesetFormatException("policy: ожидался объект.");
 
             var policy = new BypassPolicy();
+            if (version == 3)
+                policy.ReadManualRules(JsonUtil.RequireProperty(json, "manualRules", "policy"), targetCount);
+            else if (json.TryGetProperty("manualRules", out _))
+                throw new RulesetFormatException("policy.manualRules требует version=3.");
             foreach (JsonElement entry in ReadArray(json, "allowDomains"))
             {
                 string domain = ReadString(entry, "allowDomains");
@@ -101,6 +109,67 @@ namespace DnsOverride.Ruleset
                     new DomainPattern(value, regex, action == "override" ? index : -1));
             }
             return policy;
+        }
+
+        void ReadManualRules(JsonElement rules, int targetCount)
+        {
+            if (rules.ValueKind != JsonValueKind.Object)
+                throw new RulesetFormatException("policy.manualRules: ожидался объект.");
+
+            foreach (JsonProperty property in rules.EnumerateObject())
+            {
+                string key = property.Name;
+                bool exact = key.StartsWith('@');
+                string domain = ValidateDomain(exact ? key[1..] : key);
+                JsonElement value = property.Value;
+                ManualRule rule;
+                if (value.ValueKind == JsonValueKind.Number &&
+                    value.TryGetInt32(out int index) && index >= 0 && index < targetCount)
+                {
+                    rule = new ManualRule(domain, RuleAction.Override, index, exact);
+                }
+                else if (value.ValueKind == JsonValueKind.String && value.GetString() is "passthru" or "allowlist")
+                {
+                    bool allow = value.GetString() == "allowlist";
+                    _hasManualAllowlist |= allow;
+                    rule = new ManualRule(domain, allow ? RuleAction.Allowlist : RuleAction.Passthru, 0, exact);
+                }
+                else
+                {
+                    throw new RulesetFormatException("policy.manualRules: некорректное действие для " + key + ".");
+                }
+                if (!(exact ? _manualExact : _manualSuffixes).TryAdd(domain, rule))
+                    throw new RulesetFormatException("policy.manualRules: повтор домена " + key + ".");
+            }
+        }
+
+        public bool TryMatchManual(string name, out ManualRule rule)
+        {
+            ReadOnlySpan<char> domain = name.AsSpan().TrimEnd('.');
+            if (_manualExact.Count != 0 &&
+                _manualExact.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(domain, out rule))
+                return true;
+
+            if (_manualSuffixes.Count != 0)
+            {
+                var lookup = _manualSuffixes.GetAlternateLookup<ReadOnlySpan<char>>();
+                while (!domain.IsEmpty)
+                {
+                    if (lookup.TryGetValue(domain, out rule))
+                        return true;
+                    int dot = domain.IndexOf('.');
+                    if (dot < 0)
+                        break;
+                    domain = domain[(dot + 1)..];
+                }
+            }
+            rule = default;
+            return false;
+        }
+
+        public bool RestoresOriginal(string name)
+        {
+            return TryMatchManual(name, out ManualRule rule) ? rule.Action == RuleAction.Allowlist : AllowsName(name);
         }
 
         public bool AllowsName(string name)
@@ -261,6 +330,8 @@ namespace DnsOverride.Ruleset
         }
 
         readonly record struct AddressRange(UInt128 Start, UInt128 End);
+
+        internal readonly record struct ManualRule(string Domain, RuleAction Action, int TargetIndex, bool IsApex);
 
         readonly record struct DomainPattern(string Value, Regex? Regex, int TargetIndex)
         {

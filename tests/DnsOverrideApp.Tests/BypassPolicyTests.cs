@@ -48,13 +48,12 @@ public class BypassPolicyTests
     [InlineData("192.0.3.1", false)]
     [InlineData("2001:db8::42", true)]
     [InlineData("2001:db9::42", false)]
-    public async Task GeoIpTestsOriginalAddressAndPreservesWholeAnswer(string address, bool allowed)
+    public async Task ManualIpListTestsOriginalAddressAndPreservesWholeAnswer(string address, bool allowed)
     {
         var builder = new RulesetBuilder()
         {
-            Version = 2,
-            Policy = """{"allowNetworks":["192.0.2.0/24","2001:db8::/32"]}""",
-            Rules = { "WO1 com.example" }
+            Version = 3,
+            Policy = """{"manualRules":{"example.com":1},"allowNetworks":["192.0.2.0/24","2001:db8::/32"]}"""
         };
         using AppHost host = await AppHost.StartAsync(builder);
         DnsResourceRecord record = Address("upstream.test", address);
@@ -74,6 +73,53 @@ public class BypassPolicyTests
             Assert.Same(original, response);
         else
             Assert.Single(response!.Answer);
+    }
+
+    [Fact]
+    public async Task ManualRulesWinAcrossScopesAndApplyToPostProcessing()
+    {
+        var builder = new RulesetBuilder()
+        {
+            Version = 3,
+            Policy = """
+                {
+                  "manualRules":{"proton.me":"allowlist","@mail.proton.me":1,"@exact.test":"allowlist"},
+                  "allowDomains":["mail.proton.me"],
+                  "patterns":[{"kind":"substring","value":"proton","action":"override","targetIndex":0}]
+                }
+                """,
+            Rules = { "WO0 me.proton", "AO0 me.proton.api", "WO0 test.exact" }
+        };
+        using AppHost host = await AppHost.StartAsync(builder);
+
+        Assert.Null(await host.QueryAsync("proton.me", DnsResourceRecordType.A));
+        Assert.Null(await host.QueryAsync("api.proton.me", DnsResourceRecordType.A));
+        Assert.Null(await host.QueryAsync("www.proton.me", DnsResourceRecordType.A));
+        Assert.Null(await host.QueryAsync("exact.test", DnsResourceRecordType.A));
+        Assert.NotNull(await host.QueryAsync("sub.exact.test", DnsResourceRecordType.A));
+
+        DnsDatagram response = (await host.QueryAsync("MAIL.proton.me", DnsResourceRecordType.A))!;
+        Assert.Equal(IPAddress.Parse("10.8.0.2"), Assert.IsType<DnsARecordData>(Assert.Single(response.Answer).RDATA).Address);
+        var request = new DnsDatagram(4321, false, DnsOpcode.StandardQuery, false, false, true, false, false, false,
+            DnsResponseCode.NoError, [new DnsQuestionRecord("mail.proton.me", DnsResourceRecordType.A, DnsClass.IN)]);
+        Assert.Same(response, await host.App.PostProcessAsync(request, Endpoint, DnsTransportProtocol.Udp, response));
+
+        var excluded = new DnsDatagram(1234, false, DnsOpcode.StandardQuery, false, false, true, false, false, false,
+            DnsResponseCode.NoError, [new DnsQuestionRecord("api.proton.me", DnsResourceRecordType.A, DnsClass.IN)]);
+        DnsDatagram original = Answer(excluded, Address("api.proton.me", "192.0.2.41"));
+        host.Server.OriginalQuery = (_, _) => Task.FromResult(original);
+        DnsDatagram synthetic = Answer(excluded, Address("api.proton.me", "10.8.0.1"));
+        Assert.Same(original, await host.App.PostProcessAsync(excluded, Endpoint, DnsTransportProtocol.Udp, synthetic));
+    }
+
+    [Theory]
+    [InlineData(2, """{"manualRules":{}}""")]
+    [InlineData(3, """{}""")]
+    [InlineData(3, """{"manualRules":{"example.com":3}}""")]
+    public void InvalidManualRulesAreRejected(int version, string policy)
+    {
+        var builder = new RulesetBuilder() { Version = version, Policy = policy };
+        Assert.Throws<RulesetFormatException>(() => RulesetParser.Parse(builder.ToBytes(), null));
     }
 
     [Fact]

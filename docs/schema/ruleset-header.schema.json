@@ -5,11 +5,18 @@
   "type": "object",
   "required": ["version", "revision", "generatedAt", "count", "sha256", "engine", "targets", "qtypePolicy"],
   "additionalProperties": true,
-  "if": { "properties": { "version": { "const": 2 } } },
+  "if": { "properties": { "version": { "minimum": 2 } } },
   "then": { "required": ["policy"] },
   "else": { "not": { "required": ["policy"] } },
+  "allOf": [
+    {
+      "if": { "properties": { "version": { "const": 3 } } },
+      "then": { "properties": { "policy": { "required": ["manualRules"] } } },
+      "else": { "properties": { "policy": { "not": { "required": ["manualRules"] } } } }
+    }
+  ],
   "properties": {
-    "version": { "type": "integer", "enum": [1, 2] },
+    "version": { "type": "integer", "enum": [1, 2, 3] },
     "revision": { "type": "integer", "minimum": 0, "description": "Монотонный счётчик сборок. Приложение зеркалит его в runtime-state.appliedRevision." },
     "generatedAt": { "type": "string", "format": "date-time" },
     "generator": { "type": "string", "maxLength": 128, "description": "Имя и версия писателя, например 'dns-override-bot/0.4.1'." },
@@ -40,6 +47,16 @@
     "policy": {
       "type": "object",
       "properties": {
+        "manualRules": {
+          "type": "object",
+          "propertyNames": { "maxLength": 254, "pattern": "^@?[a-z0-9][a-z0-9.-]*$" },
+          "additionalProperties": {
+            "oneOf": [
+              { "type": "integer", "minimum": 0, "maximum": 255 },
+              { "enum": ["passthru", "allowlist"] }
+            ]
+          }
+        },
         "allowDomains": {
           "type": "array",
           "items": { "type": "string", "minLength": 1, "maxLength": 254, "pattern": "^@?[a-z0-9][a-z0-9.-]*$" }
